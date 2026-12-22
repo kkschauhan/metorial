@@ -183,6 +183,112 @@ describe('@slates/profiles store', () => {
     expect(store.listOAuthCredentials()).toEqual([]);
   });
 
+  it('keeps an OAuth refresh saved by another process when this process saves later', async () => {
+    let cwd = await createTempDir();
+    let setup = await SlatesCliStore.open({ cwd, scope: { key: 'integrations/demo' } });
+    let profile = setup.upsertProfile({
+      name: 'Demo',
+      target: { type: 'local', entry: './fixtures/demo-slate.mjs', exportName: 'provider' }
+    });
+    setup.upsertAuth(profile.id, {
+      authMethodId: 'oauth',
+      authType: 'auth.oauth',
+      input: {},
+      output: { token: 'old-token', refreshToken: 'old-refresh' },
+      scopes: []
+    });
+    await setup.save();
+
+    // Two CLI invocations open the same snapshot.
+    let a = await SlatesCliStore.open({ storePath: setup.storePath });
+    let b = await SlatesCliStore.open({ storePath: setup.storePath });
+
+    // A refreshes the token (the provider rotates the refresh token) and saves.
+    a.upsertAuth(profile.id, {
+      authMethodId: 'oauth',
+      authType: 'auth.oauth',
+      input: {},
+      output: { token: 'new-token', refreshToken: 'new-refresh' },
+      scopes: []
+    });
+    await a.save();
+
+    // B, still holding the old snapshot, changes something else on the same profile and saves.
+    b.setProfileConfig(profile.id, { prefix: 'from-b' });
+    await b.save();
+
+    let reopened = await SlatesCliStore.open({ storePath: setup.storePath });
+    expect(reopened.getAuth(profile.id, 'oauth')?.output).toEqual({
+      token: 'new-token',
+      refreshToken: 'new-refresh'
+    });
+    expect(reopened.requireProfile(profile.id).config).toEqual({ prefix: 'from-b' });
+
+    // B's in-memory view now reflects A's refresh as well.
+    expect(b.getAuth(profile.id, 'oauth')?.output?.refreshToken).toBe('new-refresh');
+  });
+
+  it('merges additions and removals from concurrent processes instead of overwriting them', async () => {
+    let cwd = await createTempDir();
+    let setup = await SlatesCliStore.open({ cwd, scope: { key: 'integrations/demo' } });
+    let target = {
+      type: 'local' as const,
+      entry: './fixtures/demo-slate.mjs',
+      exportName: 'provider'
+    };
+    let keep = setup.upsertProfile({ name: 'Keep', target });
+    let drop = setup.upsertProfile({ name: 'Drop', target });
+    setup.setCurrentProfile(drop.id);
+    await setup.save();
+
+    let a = await SlatesCliStore.open({ storePath: setup.storePath });
+    let b = await SlatesCliStore.open({ storePath: setup.storePath });
+
+    let added = a.upsertProfile({ name: 'Added by A', target });
+    a.upsertOAuthCredential({
+      name: 'A app',
+      authMethodId: 'oauth',
+      clientId: 'a-client',
+      clientSecret: 'a-secret'
+    });
+    await a.save();
+
+    b.removeProfile(drop.id);
+    await b.save();
+
+    let reopened = await SlatesCliStore.open({ storePath: setup.storePath });
+    expect(reopened.listProfiles().map(p => p.name)).toEqual(['Added by A', 'Keep']);
+    expect(reopened.listOAuthCredentials().map(c => c.clientId)).toEqual(['a-client']);
+    expect(reopened.data.currentProfileId).not.toBe(drop.id);
+    expect([keep.id, added.id]).toContain(reopened.data.currentProfileId);
+  });
+
+  it('serializes saves from many stores opened on the same file', async () => {
+    let cwd = await createTempDir();
+    let setup = await SlatesCliStore.open({ cwd, scope: { key: 'integrations/demo' } });
+    await setup.save();
+
+    let stores = await Promise.all(
+      Array.from({ length: 8 }, () => SlatesCliStore.open({ storePath: setup.storePath }))
+    );
+    stores.forEach((store, i) =>
+      store.upsertOAuthCredential({
+        credentialId: `cred-${i}`,
+        name: `App ${i}`,
+        authMethodId: 'oauth',
+        clientId: `client-${i}`,
+        clientSecret: `secret-${i}`
+      })
+    );
+    await Promise.all(stores.map(store => store.save()));
+
+    let reopened = await SlatesCliStore.open({ storePath: setup.storePath });
+    expect(Object.keys(reopened.data.oauthCredentials).sort()).toEqual(
+      Array.from({ length: 8 }, (_, i) => `cred-${i}`).sort()
+    );
+    await expect(access(`${setup.storePath}.lock`)).rejects.toThrow();
+  });
+
   it('creates a local client from a profile target', async () => {
     let cwd = await createTempDir();
     let entry = path.join(cwd, 'demo-slate.mjs');

@@ -1,6 +1,6 @@
 import { execFileSync } from 'child_process';
 import { randomUUID } from 'crypto';
-import { mkdir, readFile, writeFile } from 'fs/promises';
+import { mkdir, open, readFile, rename, rm, stat, writeFile } from 'fs/promises';
 import path from 'path';
 import type {
   SlatesCliStoreData,
@@ -31,6 +31,95 @@ let createEmptyStore = (): SlatesCliStoreData => ({
 });
 
 let now = () => new Date().toISOString();
+
+let LOCK_RETRY_MS = 25;
+let LOCK_TIMEOUT_MS = 10_000;
+let LOCK_STALE_MS = 30_000;
+
+let sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+let cloneData = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+
+let isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+let stableStringify = (value: unknown): string => {
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`;
+  if (isPlainObject(value)) {
+    return `{${Object.keys(value)
+      .filter(key => value[key] !== undefined)
+      .sort()
+      .map(key => `${JSON.stringify(key)}:${stableStringify(value[key])}`)
+      .join(',')}}`;
+  }
+  return JSON.stringify(value) ?? 'undefined';
+};
+
+let isSame = (a: unknown, b: unknown) => stableStringify(a) === stableStringify(b);
+
+/**
+ * Three-way merge of the store: `base` is what this process loaded, `ours` is what it holds now and `theirs` is what
+ * is on disk. A value only this process changed is written; a value only another process changed is kept. When both
+ * changed the same value, this process wins, but objects (profiles, their auth entries, credentials) are merged key by
+ * key first, so a refresh another process wrote to one profile's auth survives this process editing its config.
+ */
+let mergeThreeWay = (base: unknown, ours: unknown, theirs: unknown): unknown => {
+  if (isSame(ours, base)) return theirs;
+  if (isSame(theirs, base) || isSame(ours, theirs)) return ours;
+
+  if (isPlainObject(ours) && isPlainObject(theirs)) {
+    let baseObj = isPlainObject(base) ? base : {};
+    let merged: Record<string, unknown> = {};
+    for (let key of new Set([...Object.keys(theirs), ...Object.keys(ours)])) {
+      let value = mergeThreeWay(baseObj[key], ours[key], theirs[key]);
+      if (value !== undefined) merged[key] = value;
+    }
+    return merged;
+  }
+
+  return ours;
+};
+
+let acquireLock = async (lockPath: string) => {
+  let startedAt = Date.now();
+
+  while (true) {
+    try {
+      let handle = await open(lockPath, 'wx');
+      await handle.writeFile(`${process.pid}\n`, 'utf-8');
+      await handle.close();
+      return async () => {
+        await rm(lockPath, { force: true });
+      };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+
+      let lockStat = await stat(lockPath).catch(() => null);
+      if (lockStat && Date.now() - lockStat.mtimeMs > LOCK_STALE_MS) {
+        // Left behind by a process that crashed while saving.
+        await rm(lockPath, { force: true });
+        continue;
+      }
+
+      if (Date.now() - startedAt > LOCK_TIMEOUT_MS) {
+        throw new Error(`Timed out waiting for the Slates CLI store lock: ${lockPath}`);
+      }
+
+      await sleep(LOCK_RETRY_MS);
+    }
+  }
+};
+
+let writeFileAtomic = async (filePath: string, contents: string) => {
+  let tempPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(tempPath, contents, 'utf-8');
+    await rename(tempPath, filePath);
+  } catch (error) {
+    await rm(tempPath, { force: true });
+    throw error;
+  }
+};
 
 let ensureDir = async (dirPath: string) => {
   await mkdir(dirPath, { recursive: true });
@@ -169,6 +258,9 @@ let loadMigratedLegacyStore = async (
 };
 
 export class SlatesCliStore {
+  // The store as last read from or written to disk, used to merge with changes made by other processes on save.
+  #baseline: SlatesCliStoreData;
+
   constructor(
     readonly rootDir: string,
     readonly cliDir: string,
@@ -176,7 +268,9 @@ export class SlatesCliStore {
     readonly storePath: string,
     readonly scope: SlatesCliStoreScope | null,
     readonly data: SlatesCliStoreData
-  ) {}
+  ) {
+    this.#baseline = cloneData(data);
+  }
 
   static async open(
     opts: {
@@ -239,11 +333,47 @@ export class SlatesCliStore {
     );
   }
 
+  /**
+   * Writes this process's changes without discarding changes another process saved since this store was opened (for
+   * example an OAuth token another CLI invocation just refreshed). The read-merge-write runs under a lockfile, and the
+   * file is replaced atomically so a concurrent reader never sees a half-written store.
+   */
   async save() {
     await ensureDir(this.dirPath);
     await ensureDir(this.cliDir);
     await ensureGitIgnore(this.cliDir);
-    await writeFile(this.storePath, `${JSON.stringify(this.data, null, 2)}\n`, 'utf-8');
+
+    let release = await acquireLock(`${this.storePath}.lock`);
+    try {
+      let onDisk = await readStoreData<SlatesCliStoreData>(this.storePath);
+      let next = onDisk
+        ? (mergeThreeWay(this.#baseline, this.data, {
+            ...onDisk,
+            version: STORE_VERSION,
+            currentProfileId: onDisk.currentProfileId ?? null,
+            profiles: onDisk.profiles ?? {},
+            oauthCredentials: onDisk.oauthCredentials ?? {}
+          }) as SlatesCliStoreData)
+        : this.data;
+
+      if (next.currentProfileId && !next.profiles[next.currentProfileId]) {
+        next.currentProfileId =
+          Object.values(next.profiles).sort((a, b) => a.name.localeCompare(b.name))[0]?.id ??
+          null;
+      }
+
+      await writeFileAtomic(this.storePath, `${JSON.stringify(next, null, 2)}\n`);
+
+      if (next !== this.data) {
+        this.data.version = next.version;
+        this.data.currentProfileId = next.currentProfileId;
+        this.data.profiles = next.profiles;
+        this.data.oauthCredentials = next.oauthCredentials;
+      }
+      this.#baseline = cloneData(this.data);
+    } finally {
+      await release();
+    }
   }
 
   listProfiles() {
