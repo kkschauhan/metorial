@@ -128,6 +128,41 @@ describe('VersionedSchema', () => {
     expect(versioned.safeParse({ environment: 'bogus' }).success).toBe(false);
   });
 
+  it('does not fall back to an older version that validates a shared field more loosely', () => {
+    let base = z.object({ role: z.string() });
+    let v1 = z.object({ role: z.string() });
+    let v2 = z.object({ role: z.enum(['viewer', 'editor']) });
+
+    let versioned = defineVersionedSchema(base).versions([v1, v2]);
+
+    expect(versioned.parse({ role: 'editor' })).toEqual({ role: 'editor' });
+
+    let tightened = versioned.safeParse({ role: 'superadmin' });
+    expect(tightened.success).toBe(false);
+    if (!tightened.success) {
+      expect(tightened.error.issues[0]?.path).toEqual(['role']);
+      expect(tightened.error.issues[0]?.code).toBe('invalid_value');
+    }
+
+    // The same holds for formats, lengths and refinements on a field the input sets.
+    let v3 = z.object({ role: z.string().min(3).max(8) });
+    let lengths = defineVersionedSchema(base).versions([v1, v3]);
+    expect(lengths.safeParse({ role: 'a' }).success).toBe(false);
+    expect(lengths.parse({ role: 'admin' })).toEqual({ role: 'admin' });
+  });
+
+  it('still falls back when a newer version changed the shape of a field', () => {
+    let base = z.object({ limit: z.union([z.string(), z.number()]) });
+    let v1 = z.object({ limit: z.string() });
+    let v2 = z.object({ limit: z.number().int().positive() });
+
+    let versioned = defineVersionedSchema(base).versions([v1, v2]);
+
+    expect(versioned.parse({ limit: 'unlimited' })).toEqual({ limit: 'unlimited' });
+    expect(versioned.parse({ limit: 5 })).toEqual({ limit: 5 });
+    expect(versioned.safeParse({ limit: -5 }).success).toBe(false);
+  });
+
   it('outputs only the latest version for JSON Schema discovery', () => {
     let base = z.object({
       a: z.union([z.string(), z.number()]).optional(),

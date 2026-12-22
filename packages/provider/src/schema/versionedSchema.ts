@@ -83,6 +83,26 @@ let dropsKnownKeyFromOtherVersions = (
   return false;
 };
 
+// Issue codes that mean the input has a different shape than a version expects (a renamed, retyped or missing
+// field). Any other issue (an enum value, a format, a length, a refinement) means the input already has this
+// version's shape and only a value is rejected.
+let STRUCTURAL_ISSUE_CODES = new Set(['invalid_type', 'unrecognized_keys', 'invalid_union']);
+
+/**
+ * Whether a version rejected the input only for the value of a field the input does set. An older version must not
+ * accept that input: that would let a field the newer version tightened (say z.string() to z.enum([...])) through
+ * with the looser rule, while the advertised JSON Schema (latestSchema) shows the tighter one.
+ */
+let rejectsOnlyValues = (error: z.ZodError<any>, raw: unknown): boolean => {
+  if (!isRecord(raw) || error.issues.length === 0) return false;
+
+  return error.issues.every(issue => {
+    if (STRUCTURAL_ISSUE_CODES.has(issue.code)) return false;
+    let key = issue.path[0];
+    return typeof key === 'string' && raw[key] !== undefined;
+  });
+};
+
 export interface ResolvedInputSchema<TOutput> {
   readonly baseSchema: z.ZodType<any, unknown>;
   readonly latestSchema: z.ZodType<TOutput, unknown>;
@@ -146,6 +166,7 @@ export class VersionedSchema<TBase extends z.ZodObject<any>>
 
       let res = version.safeParse(raw);
       if (res.success) return res;
+      if (rejectsOnlyValues(res.error, raw)) return res;
       if (!bestError) bestError = res.error as z.ZodError<z.output<TBase>>;
     }
 
@@ -155,6 +176,7 @@ export class VersionedSchema<TBase extends z.ZodObject<any>>
 
       let res = version.safeParse(raw);
       if (res.success) return res;
+      if (rejectsOnlyValues(res.error, raw)) return res;
       if (!bestError) bestError = res.error as z.ZodError<z.output<TBase>>;
     }
 
